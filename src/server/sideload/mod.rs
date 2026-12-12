@@ -1,3 +1,5 @@
+pub mod jit;
+
 use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
 use tracing::info;
@@ -106,7 +108,7 @@ async fn open_cdtunnel(
     Ok((handle, handshake))
 }
 
-async fn open_cdtunnel_preferring_mdns(
+pub(crate) async fn open_cdtunnel_preferring_mdns(
     manual_ip: &str,
     mdns_ip: Option<&str>,
     pairing_bytes: &[u8],

@@ -1,7 +1,7 @@
 #[cfg(feature = "ssr")]
 #[tokio::main]
 async fn main() {
-    use axum::Router;
+    use axum::{routing::post, Extension, Router};
     use leptos::prelude::*;
     use leptos_axum::{generate_route_list, LeptosRoutes};
     use tokio::sync::mpsc;
@@ -96,7 +96,22 @@ async fn main() {
     {
         let state = app_state.clone();
         let leptos_options = leptos_options.clone();
+        // On-device JIT API (LiveContainer "JAS" enabler). Extension carries
+        // AppState so it can merge with the Leptos router (different state).
+        let jit_api = Router::new()
+            .route(
+                "/api/jit",
+                post(jas::server::sideload::jit::jit_api_handler)
+                    .get(jas::server::sideload::jit::jit_api_handler_get),
+            )
+            .route(
+                "/api/diag",
+                post(jas::server::sideload::jit::diag_api_handler),
+            )
+            .layer(Extension(app_state.clone()));
+
         let app = Router::new()
+            .merge(jit_api)
             .leptos_routes_with_context(
                 &leptos_options,
                 routes,
