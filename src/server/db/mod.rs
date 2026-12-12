@@ -109,6 +109,20 @@ pub async fn update_device_mdns_ip(pool: &SqlitePool, id: &str, ip: &str) -> sql
     Ok(())
 }
 
+pub async fn update_device_pairing_port(
+    pool: &SqlitePool,
+    id: &str,
+    port: i64,
+) -> sqlx::Result<()> {
+    // runtime query, not query!: this statement isn't in the offline cache
+    sqlx::query("UPDATE devices SET port = ? WHERE id = ?")
+        .bind(port)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_device(
     pool: &SqlitePool,

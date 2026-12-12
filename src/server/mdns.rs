@@ -110,6 +110,18 @@ async fn handle_resolved(state: &AppState, info: &mdns_sd::ServiceInfo) {
             continue;
         }
 
+        // The SRV port is the device's current RemotePairing port (dynamic
+        // since iOS 26): persist it as the last-known-good and warm the
+        // discovery cache so connects don't have to re-find it.
+        let port = info.get_port();
+        if port != 0 {
+            crate::server::sideload::remember_pairing_port(&ip.to_string(), port);
+            if let Err(e) = db::update_device_pairing_port(&state.db, &device.id, port as i64).await
+            {
+                warn!("mDNS: update port for {} failed: {e}", device.id);
+            }
+        }
+
         let ip_str = ip.to_string();
         if device.mdns_ip.as_deref() == Some(ip_str.as_str()) {
             // Same IP as last time; still bump mdns_seen_at so the UI shows

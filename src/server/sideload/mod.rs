@@ -36,6 +36,238 @@ use std::io::Write;
 
 use crate::server::{crypto::Crypto, db::storage::DbStorage};
 
+// RemotePairing port discovery. Since iOS 26 the device takes the first free
+// dynamic port at boot instead of always listening on 49152, and advertises
+// the real one via Bonjour `_remotepairing._tcp`. Mirrors siboot/BariStore:
+// env override -> last-known-good cache -> 49152 -> mDNS SRV -> knock sweep
+// of 49153..=65535 (minus lockdown's 62078). A "knock" sends the RPPairing
+// handshake frame and checks the reply carries a `message.plain` response.
+
+pub const DEFAULT_PAIRING_PORT: u16 = 49152;
+const LOCKDOWN_PORT: u16 = 62078;
+const SWEEP_WINDOW: usize = 64;
+const SWEEP_DEADLINE_SECS: u64 = 45;
+
+fn port_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, u16>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u16>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Seed/refresh the last-known-good port for an IP (also called by the mDNS
+/// browser when it resolves a device, so its port lands here immediately).
+pub(crate) fn remember_pairing_port(ip: &str, port: u16) {
+    if port == 0 || port == LOCKDOWN_PORT {
+        return;
+    }
+    let mut cache = port_cache().lock().unwrap();
+    if cache.get(ip) != Some(&port) {
+        info!("RemotePairing port for {ip} is {port}");
+        cache.insert(ip.to_string(), port);
+    }
+}
+
+fn cached_pairing_port(ip: &str) -> Option<u16> {
+    port_cache().lock().unwrap().get(ip).copied()
+}
+
+fn env_pairing_port() -> Option<u16> {
+    std::env::var("JAS_PAIRING_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&p| p != 0 && p != LOCKDOWN_PORT)
+}
+
+fn knock_frame() -> &'static [u8] {
+    static FRAME: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    FRAME.get_or_init(|| {
+        let body = serde_json::json!({
+            "message": {"plain": {"_0": {"request": {"_0": {"handshake": {"_0": {
+                "hostOptions": {"attemptPairVerify": true},
+                "wireProtocolVersion": 19,
+            }}}}}}},
+            "originatedBy": "host",
+            "sequenceNumber": 0,
+        })
+        .to_string();
+        let mut frame = Vec::with_capacity(11 + body.len());
+        frame.extend_from_slice(b"RPPairing");
+        frame.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        frame.extend_from_slice(body.as_bytes());
+        frame
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Knock {
+    Answered,
+    Closed,
+    Silent,
+}
+
+async fn knock(ip: &str, port: u16, answer: std::time::Duration) -> Knock {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = match tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        tokio::net::TcpStream::connect((ip, port)),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => return Knock::Closed,
+        _ => return Knock::Silent,
+    };
+
+    let probe = async {
+        stream.write_all(knock_frame()).await.ok()?;
+        let mut head = [0u8; 11];
+        stream.read_exact(&mut head).await.ok()?;
+        if &head[..9] != b"RPPairing" {
+            return Some(false);
+        }
+        let len = u16::from_be_bytes([head[9], head[10]]) as usize;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).await.ok()?;
+        let reply: serde_json::Value = serde_json::from_slice(&body).ok()?;
+        Some(
+            reply
+                .get("message")
+                .and_then(|m| m.get("plain"))
+                .and_then(|p| p.get("_0"))
+                .and_then(|v| v.get("response"))
+                .is_some(),
+        )
+    };
+    match tokio::time::timeout(answer, probe).await {
+        Ok(Some(true)) => Knock::Answered,
+        Ok(_) => Knock::Closed,
+        Err(_) => Knock::Closed,
+    }
+}
+
+/// Ask mDNS for the SRV port of the `_remotepairing._tcp` instance that
+/// resolves to `ip`. Fresh daemon, short wait — the background browser in
+/// `server::mdns` keeps the cache warm, this is just the on-demand path.
+async fn mdns_pairing_port(ip: &str) -> Option<u16> {
+    use mdns_sd::{ServiceDaemon, ServiceEvent};
+
+    let target: std::net::IpAddr = ip.parse().ok()?;
+    let daemon = ServiceDaemon::new().ok()?;
+    let receiver = daemon.browse("_remotepairing._tcp.local.").ok()?;
+
+    let wait = async {
+        while let Ok(event) = receiver.recv_async().await {
+            if let ServiceEvent::ServiceResolved(info) = event {
+                if info.get_addresses().contains(&target) {
+                    let port = info.get_port();
+                    if port != 0 && port != LOCKDOWN_PORT {
+                        return Some(port);
+                    }
+                }
+            }
+        }
+        None
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), wait)
+        .await
+        .ok()
+        .flatten()
+}
+
+fn sweep_ports(tried: &[u16]) -> Vec<u16> {
+    (DEFAULT_PAIRING_PORT + 1..=u16::MAX)
+        .filter(|&p| p != LOCKDOWN_PORT && !tried.contains(&p))
+        .collect()
+}
+
+async fn sweep_pairing_port(ip: &str, tried: &[u16]) -> Option<u16> {
+    let ports = sweep_ports(tried);
+    let started = std::time::Instant::now();
+    for chunk in ports.chunks(SWEEP_WINDOW) {
+        if started.elapsed() > std::time::Duration::from_secs(SWEEP_DEADLINE_SECS) {
+            info!(
+                "RemotePairing sweep of {ip} gave up after {:?}",
+                started.elapsed()
+            );
+            return None;
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for &port in chunk {
+            let ip = ip.to_string();
+            set.spawn(async move {
+                (
+                    port,
+                    knock(&ip, port, std::time::Duration::from_millis(300)).await,
+                )
+            });
+        }
+        let (mut found, mut results) = (None, 0usize);
+        let mut all_silent = true;
+        while let Some(Ok((port, verdict))) = set.join_next().await {
+            results += 1;
+            if verdict != Knock::Silent {
+                all_silent = false;
+            }
+            if verdict == Knock::Answered && found.is_none() {
+                found = Some(port);
+            }
+        }
+        if let Some(port) = found {
+            return Some(port);
+        }
+        // Nothing in a whole window even refused — the device isn't answering
+        // at all (asleep/off Wi-Fi), sweeping the rest would just burn time.
+        if all_silent && results == chunk.len() {
+            info!("RemotePairing sweep of {ip} aborted: no port answered");
+            return None;
+        }
+    }
+    None
+}
+
+/// Find the port the device's RemotePairing service answers on: env override
+/// (`JAS_PAIRING_PORT`, trusted unchecked) -> cached port -> 49152 -> mDNS
+/// SRV -> sweep. Every verified hit is cached per IP and logged.
+pub async fn discover_pairing_port(ip: &str) -> Option<u16> {
+    if let Some(port) = env_pairing_port() {
+        return Some(port);
+    }
+
+    let mut tried: Vec<u16> = Vec::new();
+    let mut candidates: Vec<u16> = Vec::new();
+    if let Some(port) = cached_pairing_port(ip) {
+        candidates.push(port);
+    }
+    if !candidates.contains(&DEFAULT_PAIRING_PORT) {
+        candidates.push(DEFAULT_PAIRING_PORT);
+    }
+    for port in candidates {
+        tried.push(port);
+        if knock(ip, port, std::time::Duration::from_secs(2)).await == Knock::Answered {
+            remember_pairing_port(ip, port);
+            return Some(port);
+        }
+    }
+
+    if let Some(port) = mdns_pairing_port(ip).await {
+        if !tried.contains(&port) {
+            tried.push(port);
+            if knock(ip, port, std::time::Duration::from_secs(2)).await == Knock::Answered {
+                remember_pairing_port(ip, port);
+                return Some(port);
+            }
+        }
+    }
+
+    info!("RemotePairing on {ip} not on cached/49152/mDNS ports; sweeping dynamic range");
+    let found = sweep_pairing_port(ip, &tried).await;
+    if let Some(port) = found {
+        remember_pairing_port(ip, port);
+    }
+    found
+}
+
 async fn open_cdtunnel(
     device_ip: &str,
     pairing_bytes: &[u8],
@@ -43,14 +275,17 @@ async fn open_cdtunnel(
     let mut rpf = RpPairingFile::from_bytes(pairing_bytes)
         .map_err(|e| anyhow::anyhow!("Invalid pairing file: {e:?}"))?;
 
-    info!("Connecting to RPPairing at {device_ip}:49152");
+    let port = discover_pairing_port(device_ip)
+        .await
+        .unwrap_or(DEFAULT_PAIRING_PORT);
+    info!("Connecting to RPPairing at {device_ip}:{port}");
     let stream = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        tokio::net::TcpStream::connect((device_ip, 49152u16)),
+        tokio::net::TcpStream::connect((device_ip, port)),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("TCP connect to {device_ip}:49152 timed out"))?
-    .map_err(|e| anyhow::anyhow!("TCP connect to {device_ip}:49152 failed: {e}"))?;
+    .map_err(|_| anyhow::anyhow!("TCP connect to {device_ip}:{port} timed out"))?
+    .map_err(|e| anyhow::anyhow!("TCP connect to {device_ip}:{port} failed: {e}"))?;
 
     let socket = RpPairingSocket::new(stream);
     let mut rpc = RemotePairingClient::new(socket, "jas");
@@ -208,21 +443,24 @@ pub async fn fetch_device_identity(
     Ok((udid, name))
 }
 
-/// TCP-level reachability check on port 49152 against a single address.
-/// Returns round-trip ms.
+/// TCP-level reachability check against a single address, on whatever port
+/// RemotePairing discovery finds there. Returns round-trip ms.
 async fn tcp_ping_one(ip: &str) -> anyhow::Result<u64> {
+    let port = discover_pairing_port(ip)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("no RemotePairing port answered on {ip}"))?;
     let start = std::time::Instant::now();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        tokio::net::TcpStream::connect((ip, 49152u16)),
+        tokio::net::TcpStream::connect((ip, port)),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("TCP connect to {ip}:49152 timed out"))?
-    .map_err(|e| anyhow::anyhow!("TCP connect to {ip}:49152 failed: {e}"))?;
+    .map_err(|_| anyhow::anyhow!("TCP connect to {ip}:{port} timed out"))?
+    .map_err(|e| anyhow::anyhow!("TCP connect to {ip}:{port} failed: {e}"))?;
     Ok(start.elapsed().as_millis() as u64)
 }
 
-/// TCP-level reachability check on port 49152, preferring the mDNS-discovered
+/// TCP-level reachability check, preferring the mDNS-discovered
 /// LAN IP and falling back to the manually configured IP when that fails. This
 /// mirrors `open_cdtunnel_preferring_mdns` so a stale mDNS address never blocks
 /// an operation that would have succeeded over the manual IP.
@@ -728,7 +966,8 @@ pub async fn refresh_provisioning_profile(
     bundle_id: &str,
     anisette_url: &str,
 ) -> anyhow::Result<()> {
-    let mut dev_session = get_dev_session(pool, apple_id, encrypted_spd, crypto, anisette_url).await?;
+    let mut dev_session =
+        get_dev_session(pool, apple_id, encrypted_spd, crypto, anisette_url).await?;
 
     let teams = dev_session
         .list_teams()
@@ -783,4 +1022,34 @@ pub async fn refresh_provisioning_profile(
 
     info!("Refresh complete");
     Ok(())
+}
+
+#[cfg(test)]
+mod port_discovery_tests {
+    use super::*;
+
+    #[test]
+    fn knock_frame_is_rppairing_framed_json() {
+        let frame = knock_frame();
+        assert_eq!(&frame[..9], b"RPPairing");
+        let len = u16::from_be_bytes([frame[9], frame[10]]) as usize;
+        assert_eq!(len, frame.len() - 11);
+        let body: serde_json::Value = serde_json::from_slice(&frame[11..]).unwrap();
+        assert_eq!(body["sequenceNumber"], 0);
+        assert_eq!(body["originatedBy"], "host");
+        assert_eq!(
+            body["message"]["plain"]["_0"]["request"]["_0"]["handshake"]["_0"]
+                ["wireProtocolVersion"],
+            19
+        );
+    }
+
+    #[test]
+    fn sweep_skips_lockdown_and_tried() {
+        let ports = sweep_ports(&[49152, 50000]);
+        assert!(!ports.contains(&62078));
+        assert!(!ports.contains(&50000));
+        assert_eq!(ports.first(), Some(&(DEFAULT_PAIRING_PORT + 1)));
+        assert_eq!(*ports.last().unwrap(), u16::MAX);
+    }
 }
